@@ -21,6 +21,29 @@ Item {
 	height: Bar.height + General.rectMargin / 1.5
 	opacity: activePlayer ? 1 : 0
 
+	property real discRotation: 0
+
+	onActivePlayerChanged: discSpinAnim.stop()
+
+	Connections {
+		target: Services.Mpris
+		function onScratched(direction, speed) {
+			const turns = speed >= 1.8 ? 2 : 1;
+			discSpinAnim.duration = Math.round(Math.max(220, 520 - speed * 110));
+			discSpinAnim.from = root.discRotation;
+			discSpinAnim.to = (discSpinAnim.running ? discSpinAnim.to : root.discRotation) + (direction > 0 ? 360 : -360) * turns;
+			discSpinAnim.restart();
+		}
+	}
+
+	NumberAnimation {
+		id: discSpinAnim
+		target: root
+		property: "discRotation"
+		duration: 460
+		easing.type: Easing.OutQuad
+	}
+
 	IRect {
 		id: rect
 		anchors.verticalCenter: parent.verticalCenter
@@ -37,7 +60,7 @@ Item {
 			handle: Item
 			from: 0
 			to: activePlayer?.length || 0
-			value: activePlayer?.position || 0
+			value: Services.Mpris.isScratching ? Services.Mpris.scratchPos : (activePlayer?.position || 0)
 			background: IRect {
 				anchors.fill: parent
 				color: Colors.accent
@@ -52,7 +75,8 @@ Item {
 
 					Behavior on width {
 						NumberAnimation {
-							duration: General.animationDuration / 2
+							duration: Services.Mpris.isScratching ? 120 : General.animationDuration / 2
+							easing.type: Easing.OutQuad
 						}
 					}
 				}
@@ -78,7 +102,10 @@ Item {
 						root.activePlayer?.next();
 				}
 				onWheel: mouse => {
-					root.activePlayer?.seek(-mouse.angleDelta.y * Bar.mediaScrollScale);
+					const delta = -mouse.angleDelta.y * Bar.mediaScrollScale;
+					if (delta === 0)
+						return;
+					Services.Mpris.scratchSeek(delta, 0);
 				}
 			}
 		}
@@ -123,12 +150,21 @@ Item {
 				ClippingWrapperRectangle {
 					id: image
 					anchors.fill: parent
-					radius: 6
+					radius: Services.Mpris.isScratching ? image.width / 2 : 6
 					color: "transparent"
+
+					Behavior on radius {
+						NumberAnimation {
+							duration: 150
+							easing.type: Easing.InOutQuad
+						}
+					}
+
 					child: Image {
 						id: albumArt
 						// IconImage makes it less crisp and blurry
 						anchors.fill: parent
+						rotation: root.discRotation
 						source: activePlayer?.trackArtUrl || Quickshell.iconPath(Services.AppSearch.guessIcon(activePlayer?.desktopEntry), "image-missing")
 						antialiasing: true
 						asynchronous: true

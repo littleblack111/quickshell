@@ -37,9 +37,9 @@ Singleton {
 	readonly property int moduleRadius: Style.rounding.small
 
 	readonly property double mediaPausedOpacity: 0.75
-	readonly property double mediaScrollScale: 1 / 25 // 5sec
+	readonly property double mediaScrollScale: 1 / 80 // 1.5sec
 	readonly property double hoverScale: 1.2
-	readonly property string preferedPlayer: "spotify"
+	property string preferedPlayer: ""
 
 	readonly property double bgTransparency: 0.25
 }

@@ -16,6 +16,15 @@ Scope {
 
 	property var standaloneObj: ({})
 
+	function parseSeekDelta(delta: string): real {
+		const s = delta.trim();
+		if (s.endsWith("+"))
+			return parseFloat(s.slice(0, -1));
+		if (s.endsWith("-"))
+			return -parseFloat(s.slice(0, -1));
+		return parseFloat(s);
+	}
+
 	Bar {}
 
 	PersistentProperties {
@@ -58,6 +67,60 @@ Scope {
 				componentName: component
 			});
 			root.standaloneObj.name = component;
+		}
+	}
+
+	IpcHandler {
+		target: "mpris"
+
+		function seek(delta: string): void {
+			const val = root.parseSeekDelta(delta);
+			if (!Number.isFinite(val) || val === 0)
+				return;
+			Mpris.scratchSeek(val, 0);
+		}
+
+		function seekPlayer(delta: string, player: string): void {
+			const val = root.parseSeekDelta(delta);
+			if (!Number.isFinite(val) || val === 0)
+				return;
+			Mpris.scratchSeek(val, 0, player);
+		}
+
+		function forward(seconds: real): void {
+			const val = Math.abs(seconds);
+			if (!Number.isFinite(val) || val === 0)
+				return;
+			Mpris.scratchSeek(val, 0);
+		}
+
+		function forwardPlayer(seconds: real, player: string): void {
+			const val = Math.abs(seconds);
+			if (!Number.isFinite(val) || val === 0)
+				return;
+			Mpris.scratchSeek(val, 0, player);
+		}
+
+		function backward(seconds: real): void {
+			const val = Math.abs(seconds);
+			if (!Number.isFinite(val) || val === 0)
+				return;
+			Mpris.scratchSeek(-val, 0);
+		}
+
+		function backwardPlayer(seconds: real, player: string): void {
+			const val = Math.abs(seconds);
+			if (!Number.isFinite(val) || val === 0)
+				return;
+			Mpris.scratchSeek(-val, 0, player);
+		}
+
+		function setPosition(position: real): void {
+			Mpris.scratchSetPosition(position);
+		}
+
+		function setPositionPlayer(position: real, player: string): void {
+			Mpris.scratchSetPosition(position, player);
 		}
 	}
 
