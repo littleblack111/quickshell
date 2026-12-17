@@ -11,6 +11,7 @@ import Quickshell.Io
 import Quickshell.Services.Mpris
 
 import qs.config
+import core
 
 /**
  * A service that provides easy access to the active Mpris player.
@@ -18,12 +19,52 @@ import qs.config
 Singleton {
 	id: root
 	property MprisPlayer trackedPlayer: null
-	property MprisPlayer activePlayer: Mpris.players.values.find(i => i.desktopEntry === Bar.preferedPlayer) ?? trackedPlayer ?? Mpris.players.values[0] ?? null
+	property MprisPlayer activePlayer: root.preferredPlayer() ?? (root.isSelectablePlayer(root.trackedPlayer) ? root.trackedPlayer : root.fallbackPlayer())
+	property bool isScratching: false
+	property real scratchPos: 0
+	property real _pendingDelta: 0
+	property MprisPlayer _scratchPlayer: null
+	property double _lastScratchMs: 0
+	property real _scrollRate: 0
 	signal trackChanged(reverse: bool)
+	signal scratched(direction: real, speed: real)
 
 	property bool __reverse: false
 
 	property var activeTrack
+
+	Component.onCompleted: DiscScratch.set_target(activePlayer?.desktopEntry ?? "", activePlayer?.identity ?? "")
+
+	Timer {
+		id: seekDebounceTimer
+		interval: 65
+		repeat: false
+		onTriggered: {
+			const p = root._scratchPlayer ?? root.activePlayer;
+			if (p?.canSeek) {
+				if (p.positionSupported) {
+					p.position = root.scratchPos;
+				} else if (root._pendingDelta !== 0) {
+					p.seek(root._pendingDelta);
+				}
+			}
+			root._pendingDelta = 0;
+			scratchReleaseTimer.restart();
+		}
+	}
+
+	Timer {
+		id: scratchReleaseTimer
+		interval: 410
+		repeat: false
+		onTriggered: {
+			(root._scratchPlayer ?? root.activePlayer)?.positionChanged();
+			root._lastScratchMs = 0;
+			root._scrollRate = 0;
+			root.isScratching = false;
+			root._scratchPlayer = null;
+		}
+	}
 
 	Timer {
 		running: root.activePlayer?.playbackState == MprisPlaybackState.Playing && root.activePlayer?.positionSupported
@@ -39,28 +80,21 @@ Singleton {
 			required property MprisPlayer modelData
 			target: modelData
 
-			Component.onCompleted: {
-				if (root.trackedPlayer == null || modelData.isPlaying) {
-					root.trackedPlayer = modelData;
-				}
+			Component.onDestruction: {
+				if (root.isSelectablePlayer(modelData) && root.trackedPlayer === modelData)
+					root.trackedPlayer = null;
 			}
 
-			Component.onDestruction: {
-				if (root.trackedPlayer == null || !root.trackedPlayer.isPlaying) {
-					for (const player of Mpris.players.values) {
-						if (player.playbackState.isPlaying) {
-							root.trackedPlayer = player;
-							break;
-						}
-					}
-
-					if (trackedPlayer == null && Mpris.players.values.length != 0) {
-						trackedPlayer = Mpris.players.values[0];
-					}
-				}
+			function onPostTrackChanged() {
+				if (!root.isSelectablePlayer(modelData))
+					return;
+				if (root.trackedPlayer !== modelData)
+					root.trackedPlayer = modelData;
 			}
 
 			function onPlaybackStateChanged() {
+				if (!root.isSelectablePlayer(modelData))
+					return;
 				if (root.trackedPlayer !== modelData)
 					root.trackedPlayer = modelData;
 			}
@@ -90,7 +124,147 @@ Singleton {
 		// }
 	}
 
-	onActivePlayerChanged: this.updateTrack()
+	onActivePlayerChanged: {
+		const prev = root._scratchPlayer;
+		if (prev && prev !== activePlayer && root._pendingDelta !== 0 && prev.canSeek && Mpris.players.values.includes(prev)) {
+			if (prev.positionSupported)
+				prev.position = root.scratchPos;
+			else
+				prev.seek(root._pendingDelta);
+		}
+		seekDebounceTimer.stop();
+		scratchReleaseTimer.stop();
+		root.isScratching = false;
+		root._pendingDelta = 0;
+		root._scratchPlayer = null;
+		root._lastScratchMs = 0;
+		root._scrollRate = 0;
+		DiscScratch.set_target(activePlayer?.desktopEntry ?? "", activePlayer?.identity ?? "");
+		this.updateTrack();
+	}
+
+	function playerInstance(player: MprisPlayer): string {
+		const prefix = "org.mpris.MediaPlayer2.";
+		const name = player?.dbusName ?? "";
+		return name.startsWith(prefix) ? name.slice(prefix.length) : name;
+	}
+
+	function isSelectablePlayer(player: MprisPlayer): bool {
+		return player != null && root.playerInstance(player) !== "playerctld";
+	}
+
+	function matchesPlayer(player: MprisPlayer, selector: string): bool {
+		if (selector === "%any")
+			return true;
+		const instance = root.playerInstance(player);
+		return selector === instance || (instance.startsWith(selector) && instance.length > selector.length && instance[selector.length] === ".");
+	}
+
+	function preferredPlayer(): MprisPlayer {
+		const selector = (Bar.preferedPlayer ?? "").trim();
+		if (selector === "")
+			return null;
+		return Mpris.players.values.find(p => root.isSelectablePlayer(p) && (root.matchesPlayer(p, selector) || p.desktopEntry === selector)) ?? null;
+	}
+
+	function setPreferredPlayer(player: MprisPlayer) {
+		if (root.isSelectablePlayer(player))
+			Bar.preferedPlayer = root.playerInstance(player).split(".")[0];
+	}
+
+	function orderedPlayers() {
+		const players = Mpris.players.values.filter(p => root.isSelectablePlayer(p));
+		if (root.isSelectablePlayer(root.activePlayer)) {
+			const idx = players.indexOf(root.activePlayer);
+			if (idx > 0) {
+				players.splice(idx, 1);
+				players.unshift(root.activePlayer);
+			}
+		}
+		return players;
+	}
+
+	function fallbackPlayer(): MprisPlayer {
+		const players = Mpris.players.values.filter(p => root.isSelectablePlayer(p));
+		const proxy = Mpris.players.values.find(p => root.playerInstance(p) === "playerctld");
+		if (proxy && (proxy.desktopEntry !== "" || proxy.identity !== "")) {
+			const active = players.find(p => p.desktopEntry === proxy.desktopEntry && p.identity === proxy.identity);
+			if (active)
+				return active;
+		}
+		const playing = players.find(p => p.isPlaying);
+		if (playing)
+			return playing;
+		players.sort((a, b) => root.playerInstance(a) < root.playerInstance(b) ? -1 : root.playerInstance(a) > root.playerInstance(b) ? 1 : 0);
+		return players[0] ?? null;
+	}
+
+	function resolvePlayer(selector: string): MprisPlayer {
+		const spec = (selector ?? "").trim();
+		if (spec === "")
+			return root.isSelectablePlayer(root.activePlayer) ? root.activePlayer : null;
+		const players = root.orderedPlayers();
+		for (const raw of spec.split(",")) {
+			const name = raw.trim();
+			if (name === "")
+				continue;
+			const match = players.find(p => root.matchesPlayer(p, name));
+			if (match)
+				return match;
+		}
+		return null;
+	}
+
+	function scratchSeek(delta: real, intensity: real, playerSelector = "") {
+		const p = root.resolvePlayer(playerSelector);
+		if (!p?.canSeek || !Number.isFinite(delta) || delta === 0)
+			return;
+		if (p !== root.activePlayer)
+			root.setActivePlayer(p);
+		else
+			root.setPreferredPlayer(p);
+		const now = Date.now();
+		const dt = Math.max(15, now - root._lastScratchMs);
+		if (!root.isScratching || root._lastScratchMs === 0 || dt > 500) {
+			root._scrollRate = Math.abs(delta) / 0.45;
+		} else {
+			const instRate = Math.abs(delta) / (dt / 1000.0);
+			root._scrollRate = root._scrollRate * 0.45 + instRate * 0.55;
+		}
+		root._lastScratchMs = now;
+		const computedSpeed = Math.min(3.0, Math.max(0.25, Math.sqrt(root._scrollRate / 11.0)));
+		const speed = intensity > 0 ? Math.min(3.0, Math.max(0.25, intensity)) : computedSpeed;
+		const dir = delta > 0 ? 1.0 : -1.0;
+		if (p.isPlaying || p.playbackState === MprisPlaybackState.Playing) {
+			DiscScratch.scratch(dir, speed);
+		}
+		const base = root.isScratching ? root.scratchPos : (p.positionSupported ? p.position : 0);
+		const target = p.positionSupported ? Math.max(0, Math.min(p.length || Infinity, base + delta)) : base + delta;
+		root.isScratching = true;
+		root._scratchPlayer = p;
+		root.scratchPos = target;
+		root._pendingDelta += delta;
+		root.scratched(dir, speed);
+		scratchReleaseTimer.interval = Math.round(300 + Math.min(180, speed * 70));
+		scratchReleaseTimer.stop();
+		seekDebounceTimer.restart();
+	}
+
+	function scratchSetPosition(position: real, playerSelector = "") {
+		const p = root.resolvePlayer(playerSelector);
+		if (!p?.canSeek || !p.positionSupported || !Number.isFinite(position))
+			return;
+		if (p !== root.activePlayer)
+			root.setActivePlayer(p);
+		else
+			root.setPreferredPlayer(p);
+		const clamped = Math.max(0, Math.min(p.length || Infinity, position));
+		const cur = root.isScratching ? root.scratchPos : p.position;
+		const delta = clamped - cur;
+		if (Math.abs(delta) < 0.01)
+			return;
+		root.scratchSeek(delta, 0, playerSelector);
+	}
 
 	function updateTrack() {
 		// console.log(`update: ${this.activePlayer?.trackTitle ?? ""} : ${this.activePlayer?.trackArtists}`);
@@ -165,5 +339,6 @@ Singleton {
 		}
 
 		this.trackedPlayer = targetPlayer;
+		root.setPreferredPlayer(targetPlayer);
 	}
 }
