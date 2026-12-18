@@ -26,6 +26,12 @@ Singleton {
 	property MprisPlayer _scratchPlayer: null
 	property double _lastScratchMs: 0
 	property real _scrollRate: 0
+	property int _skipPhase: 0
+	property MprisPlayer _skipPlayer: null
+	property bool _skipPaused: false
+	property bool _skipAdvanced: false
+	property bool _skipResumed: false
+	property double _skipStartMs: 0
 	signal trackChanged(reverse: bool)
 	signal scratched(direction: real, speed: real)
 
@@ -64,6 +70,13 @@ Singleton {
 			root.isScratching = false;
 			root._scratchPlayer = null;
 		}
+	}
+
+	Timer {
+		id: scratchSkipTimer
+		interval: 10
+		repeat: true
+		onTriggered: root.pollScratchSkip()
 	}
 
 	Timer {
@@ -125,6 +138,8 @@ Singleton {
 	}
 
 	onActivePlayerChanged: {
+		if (root._skipPhase !== 0)
+			root.finishScratchSkip();
 		const prev = root._scratchPlayer;
 		if (prev && prev !== activePlayer && root._pendingDelta !== 0 && prev.canSeek && Mpris.players.values.includes(prev)) {
 			if (prev.positionSupported)
@@ -264,6 +279,89 @@ Singleton {
 		if (Math.abs(delta) < 0.01)
 			return;
 		root.scratchSeek(delta, 0, playerSelector);
+	}
+
+	function scratchNext() {
+		const p = root.activePlayer;
+		if (!p || root._skipPhase !== 0)
+			return;
+		const playing = p.isPlaying || p.playbackState === MprisPlaybackState.Playing;
+		const speed = 1.5;
+		root._skipPlayer = p;
+		root._skipPhase = 1;
+		root._skipPaused = false;
+		root._skipAdvanced = false;
+		root._skipResumed = false;
+		root._skipStartMs = Date.now();
+		root.scratched(1.0, speed);
+		if (!playing) {
+			root.finishScratchSkip();
+			return;
+		}
+		seekDebounceTimer.stop();
+		scratchReleaseTimer.stop();
+		root._pendingDelta = 0;
+		root._lastScratchMs = 0;
+		root._scrollRate = 0;
+		root.isScratching = true;
+		root._scratchPlayer = p;
+		root.scratchPos = p.length > 0 ? p.length : (p.position ?? 0);
+		DiscScratch.scratch(1.0, speed);
+		scratchSkipTimer.restart();
+	}
+
+	function pollScratchSkip() {
+		const active = DiscScratch.is_scratching();
+		if (root._skipPhase === 1) {
+			if (active) {
+				root._skipPhase = 2;
+				if (root._skipPlayer?.canPause) {
+					root._skipPaused = true;
+					root._skipPlayer.pause();
+					root._skipPlayer.next();
+					root._skipPlayer.pause();
+					root._skipAdvanced = true;
+				}
+			} else if (Date.now() - root._skipStartMs >= 80) {
+				root.finishScratchSkip();
+			}
+			return;
+		}
+		if (root._skipPhase !== 2)
+			return;
+		const p = root._skipPlayer;
+		if (root._skipPaused && root._skipAdvanced && !root._skipResumed && p === root.activePlayer && DiscScratch.is_releasing()) {
+			root._skipResumed = true;
+			p.play();
+		}
+		if (!active || Date.now() - root._skipStartMs > 1600)
+			root.finishScratchSkip();
+	}
+
+	function finishScratchSkip() {
+		scratchSkipTimer.stop();
+		const p = root._skipPlayer;
+		const paused = root._skipPaused;
+		const advanced = root._skipAdvanced;
+		const resumed = root._skipResumed;
+		root._skipPhase = 0;
+		root._skipPlayer = null;
+		root._skipPaused = false;
+		root._skipAdvanced = false;
+		root._skipResumed = false;
+		root.isScratching = false;
+		root._scratchPlayer = null;
+		root.scratchPos = 0;
+		if (!p || p !== root.activePlayer) {
+			if (paused && !resumed && p && Mpris.players.values.includes(p))
+				p.play();
+			return;
+		}
+		root.__reverse = false;
+		if (!advanced)
+			p.next();
+		if (paused && !resumed)
+			p.play();
 	}
 
 	function updateTrack() {
