@@ -23,6 +23,9 @@ mod qobject {
 
         #[qinvokable]
         fn scratch(self: Pin<&mut DiscScratch>, direction: f32, intensity: f32);
+
+        #[qinvokable]
+        fn is_scratching(self: Pin<&mut DiscScratch>) -> bool;
     }
 }
 
@@ -61,5 +64,9 @@ impl qobject::DiscScratch {
                 direction, intensity,
             );
         }
+    }
+
+    fn is_scratching(self: Pin<&mut Self>) -> bool {
+        self.rust().engine.as_ref().is_some_and(DiscScratchEngine::is_scratching)
     }
 }

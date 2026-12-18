@@ -5,7 +5,11 @@ use std::{
     io::Cursor,
     mem,
     rc::Rc,
-    sync::{Arc, Mutex, Once, mpsc},
+    sync::{
+        Arc, Mutex, Once,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -800,6 +804,7 @@ impl EngineState {
 
 pub struct DiscScratchEngine {
     cmd_tx: pw::channel::Sender<Command>,
+    scratch_active: Arc<AtomicBool>,
     last_target: Mutex<
         Option<(
             String,
@@ -815,13 +820,17 @@ impl DiscScratchEngine {
 
         let (cmd_tx, cmd_rx) = pw::channel::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let scratch_active = Arc::new(AtomicBool::new(false));
+        let thread_scratch_active = Arc::clone(&scratch_active);
 
         let thread = thread::Builder::new()
             .name("pw-disc-scratch".to_owned())
             .spawn(
                 move || {
                     run_pw_loop(
-                        cmd_rx, ready_tx,
+                        cmd_rx,
+                        ready_tx,
+                        thread_scratch_active,
                     )
                 },
             )
@@ -831,6 +840,7 @@ impl DiscScratchEngine {
             Ok(Ok(())) => Ok(
                 Self {
                     cmd_tx,
+                    scratch_active,
                     last_target: Mutex::new(None),
                     thread: Some(thread),
                 },
@@ -875,6 +885,10 @@ impl DiscScratchEngine {
                 intensity,
             },
         );
+    }
+
+    pub fn is_scratching(&self) -> bool {
+        self.scratch_active.load(Ordering::Acquire)
     }
 }
 
@@ -1248,17 +1262,23 @@ fn finish_scratch(
     state: &mut EngineState,
     shared: &Arc<Mutex<SharedAudioState>>,
     wd_tx: &mpsc::Sender<WatchdogCmd>,
+    scratch_active: &AtomicBool,
 ) {
     let _ = wd_tx.send(WatchdogCmd::Disarm);
     if let Ok(mut guard) = shared.lock() {
         guard.scratch_active = false;
     }
     restore_ducked_node(state);
+    scratch_active.store(
+        false,
+        Ordering::Release,
+    );
 }
 
 fn run_pw_loop(
     cmd_rx: pw::channel::Receiver<Command>,
     ready_tx: mpsc::SyncSender<Result<(), String>>,
+    scratch_active: Arc<AtomicBool>,
 ) {
     let init_res = (|| -> Result<_, String> {
         let mainloop = MainLoopRc::new(None).map_err(|e| format!("MainLoopRc::new: {e}"))?;
@@ -1448,6 +1468,7 @@ fn run_pw_loop(
             let state = Rc::clone(&state);
             let shared = Arc::clone(&shared);
             let wd_tx = wd_tx.clone();
+            let scratch_active = Arc::clone(&scratch_active);
             move |evt| match evt {
                 InternalEvent::SetPlayerDuck(gain) => {
                     let cur_gain = shared.lock().map_or(
@@ -1478,7 +1499,10 @@ fn run_pw_loop(
                         );
                         let mut st = state.borrow_mut();
                         finish_scratch(
-                            &mut st, &shared, &wd_tx,
+                            &mut st,
+                            &shared,
+                            &wd_tx,
+                            &scratch_active,
                         );
                     }
                 }
@@ -1486,7 +1510,10 @@ fn run_pw_loop(
                     let mut st = state.borrow_mut();
                     if st.scratch_seq == seq && st.ducked_node_id.is_some() {
                         finish_scratch(
-                            &mut st, &shared, &wd_tx,
+                            &mut st,
+                            &shared,
+                            &wd_tx,
+                            &scratch_active,
                         );
                     }
                 }
@@ -1617,6 +1644,7 @@ fn run_pw_loop(
                 let core = core.clone();
                 let shared = Arc::clone(&shared);
                 let wd_tx = wd_tx.clone();
+                let scratch_active = Arc::clone(&scratch_active);
                 move |id| {
                     let mut st = state.borrow_mut();
                     if st.clients.remove(&id).is_some() {
@@ -1629,7 +1657,10 @@ fn run_pw_loop(
                         if st.ducked_node_id == Some(id) {
                             st.ducked_node_id = None;
                             finish_scratch(
-                                &mut st, &shared, &wd_tx,
+                                &mut st,
+                                &shared,
+                                &wd_tx,
+                                &scratch_active,
                             );
                         }
                         reconcile_target(
@@ -1649,6 +1680,7 @@ fn run_pw_loop(
             let core = core.clone();
             let shared = Arc::clone(&shared);
             let wd_tx = wd_tx.clone();
+            let scratch_active = Arc::clone(&scratch_active);
             move |cmd| match cmd {
                 Command::SetTarget {
                     desktop_entry,
@@ -1660,7 +1692,10 @@ fn run_pw_loop(
                     }
                     if st.ducked_node_id.is_some() {
                         finish_scratch(
-                            &mut st, &shared, &wd_tx,
+                            &mut st,
+                            &shared,
+                            &wd_tx,
+                            &scratch_active,
                         );
                     }
                     st.desktop_entry = desktop_entry;
@@ -1706,6 +1741,11 @@ fn run_pw_loop(
                         return;
                     }
 
+                    scratch_active.store(
+                        true,
+                        Ordering::Release,
+                    );
+
                     if st.ducked_node_id != Some(target_id) {
                         if let Some(entry) = st.nodes.get(&target_id) {
                             if !entry.user_muted.get() {
@@ -1721,7 +1761,10 @@ fn run_pw_loop(
                 Command::Shutdown => {
                     let mut st = state.borrow_mut();
                     finish_scratch(
-                        &mut st, &shared, &wd_tx,
+                        &mut st,
+                        &shared,
+                        &wd_tx,
+                        &scratch_active,
                     );
                     if let Some(ml) = mainloop_weak.upgrade() {
                         ml.quit();
@@ -1739,7 +1782,10 @@ fn run_pw_loop(
     {
         let mut st = state.borrow_mut();
         finish_scratch(
-            &mut st, &shared, &wd_tx,
+            &mut st,
+            &shared,
+            &wd_tx,
+            &scratch_active,
         );
         st.active_capture = None;
         st.nodes.clear();

@@ -99,7 +99,7 @@ Item {
 					if (mouse.button === Qt.MiddleButton)
 						root.activePlayer?.togglePlaying();
 					else if (mouse.button === Qt.RightButton)
-						root.activePlayer?.next();
+						Services.Mpris.scratchNext();
 				}
 				onWheel: mouse => {
 					const delta = -mouse.angleDelta.y * Bar.mediaScrollScale;
