@@ -241,6 +241,16 @@ impl ScratchDsp {
             && self.total_frames.saturating_sub(self.elapsed_frames) <= self.fade_out_frames
     }
 
+    pub fn reset_idle(&mut self) {
+        self.phase = DspPhase::Idle;
+        self.elapsed_frames = 0;
+        self.total_frames = 0;
+        self.reenter_frames_left = 0;
+        self.cur_scratch_gain = 0.0;
+        self.cur_player_gain = 1.0;
+        self.last_sent_player_gain = 1.0;
+    }
+
     pub fn clear_ring(&mut self) {
         self.write_pos = 0;
         self.valid_frames = 0;
@@ -790,6 +800,7 @@ struct EngineState {
     ducked_node_id: Option<u32>,
     scratch_seq: u64,
     active_capture: Option<ActiveCapture>,
+    playback: Option<StreamRc>,
 }
 
 impl EngineState {
@@ -803,6 +814,7 @@ impl EngineState {
             ducked_node_id: None,
             scratch_seq: 0,
             active_capture: None,
+            playback: None,
         }
     }
 }
@@ -899,6 +911,7 @@ impl DiscScratchEngine {
 
     pub fn is_scratching(&self) -> bool {
         self.scratch_active.load(Ordering::Acquire)
+            || self.shared.try_lock().is_ok_and(|guard| !guard.dsp.is_idle())
     }
 
     pub fn is_releasing(&self) -> bool {
@@ -1192,6 +1205,9 @@ fn reconcile_target(state: &mut EngineState, core: &CoreRc, shared: &Arc<Mutex<S
                     .as_ref()
                     .is_some_and(|c| c.node_id == node_id && c.serial == entry.serial)
                 {
+                    ensure_target_ducked(
+                        state, shared,
+                    );
                     return;
                 }
             }
@@ -1224,6 +1240,37 @@ fn reconcile_target(state: &mut EngineState, core: &CoreRc, shared: &Arc<Mutex<S
             }
         }
     }
+    ensure_target_ducked(
+        state, shared,
+    );
+}
+
+fn ensure_target_ducked(state: &mut EngineState, shared: &Arc<Mutex<SharedAudioState>>) {
+    let Some(target_id) = state.matched_node_id else {
+        return;
+    };
+    if state.ducked_node_id == Some(target_id) {
+        return;
+    }
+    let Some(gain) = shared
+        .lock()
+        .ok()
+        .and_then(|guard| (!guard.dsp.is_idle()).then_some(guard.dsp.last_sent_player_gain))
+    else {
+        return;
+    };
+    let can_duck = state.nodes.get(&target_id).is_some_and(|entry| !entry.user_muted.get());
+    if !can_duck {
+        return;
+    }
+    restore_ducked_node(state);
+    if let Some(entry) = state.nodes.get(&target_id) {
+        entry.self_ducking.set(true);
+    }
+    state.ducked_node_id = Some(target_id);
+    apply_player_duck(
+        state, gain,
+    );
 }
 
 fn apply_player_duck(state: &EngineState, gain: f32) {
@@ -1281,8 +1328,12 @@ fn finish_scratch(
     let _ = wd_tx.send(WatchdogCmd::Disarm);
     if let Ok(mut guard) = shared.lock() {
         guard.scratch_active = false;
+        guard.dsp.reset_idle();
     }
     restore_ducked_node(state);
+    if let Some(playback) = &state.playback {
+        let _ = playback.set_active(false);
+    }
     scratch_active.store(
         false,
         Ordering::Release,
@@ -1331,7 +1382,6 @@ fn run_pw_loop(
             *pw::keys::NODE_NAME => SCRATCH_PLAYBACK_NODE,
             *pw::keys::APP_NAME => SCRATCH_APP_NAME,
             *pw::keys::NODE_LATENCY => "256/48000",
-            *pw::keys::NODE_PASSIVE => "true",
         },
     ) {
         Ok(s) => s,
@@ -1448,6 +1498,8 @@ fn run_pw_loop(
         let _ = ready_tx.send(Err(format!("playback connect: {e}")));
         return;
     }
+    let _ = playback.set_active(false);
+    state.borrow_mut().playback = Some(playback.clone());
 
     let (wd_tx, wd_rx) = mpsc::channel::<WatchdogCmd>();
     let wd_evt_tx = evt_tx.clone();
@@ -1670,12 +1722,6 @@ fn run_pw_loop(
                     if st.nodes.remove(&id).is_some() {
                         if st.ducked_node_id == Some(id) {
                             st.ducked_node_id = None;
-                            finish_scratch(
-                                &mut st,
-                                &shared,
-                                &wd_tx,
-                                &scratch_active,
-                            );
                         }
                         reconcile_target(
                             &mut st, &core, &shared,
@@ -1759,6 +1805,9 @@ fn run_pw_loop(
                         true,
                         Ordering::Release,
                     );
+                    if let Some(playback) = &st.playback {
+                        let _ = playback.set_active(true);
+                    }
 
                     if st.ducked_node_id != Some(target_id) {
                         if let Some(entry) = st.nodes.get(&target_id) {
@@ -2046,6 +2095,33 @@ mod tests {
             fast_peak_vel > slow_peak_vel + 1.5,
             "expected fast peak |vel| ({fast_peak_vel}) > slow ({slow_peak_vel})"
         );
+    }
+
+    #[test]
+    fn reset_idle_discards_pending_scratch_audio() {
+        let mut dsp = ScratchDsp::new();
+        fill_sine(
+            &mut dsp,
+            RING_FRAMES,
+            440.0,
+        );
+        assert!(
+            dsp.trigger_scratch(
+                1.0, 1.5,
+            )
+        );
+        let mut out = vec![0.0_f32; 256 * CHANNELS];
+        let ev = dsp.render(&mut out);
+        assert!(!ev.finished);
+        assert!(!dsp.is_idle());
+
+        dsp.reset_idle();
+        out.fill(1.0);
+        let ev = dsp.render(&mut out);
+        assert!(dsp.is_idle());
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert!(ev.player_gain.is_none());
+        assert!(!ev.finished);
     }
 
     #[test]
