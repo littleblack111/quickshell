@@ -77,50 +77,50 @@ Scope {
 			const val = root.parseSeekDelta(delta);
 			if (!Number.isFinite(val) || val === 0)
 				return;
-			Mpris.scratchSeek(val, 0);
+			Mpris.scratchSeek(val, 0, "", false);
 		}
 
 		function seekPlayer(delta: string, player: string): void {
 			const val = root.parseSeekDelta(delta);
 			if (!Number.isFinite(val) || val === 0)
 				return;
-			Mpris.scratchSeek(val, 0, player);
+			Mpris.scratchSeek(val, 0, player, false);
 		}
 
 		function forward(seconds: real): void {
 			const val = Math.abs(seconds);
 			if (!Number.isFinite(val) || val === 0)
 				return;
-			Mpris.scratchSeek(val, 0);
+			Mpris.scratchSeek(val, 0, "", false);
 		}
 
 		function forwardPlayer(seconds: real, player: string): void {
 			const val = Math.abs(seconds);
 			if (!Number.isFinite(val) || val === 0)
 				return;
-			Mpris.scratchSeek(val, 0, player);
+			Mpris.scratchSeek(val, 0, player, false);
 		}
 
 		function backward(seconds: real): void {
 			const val = Math.abs(seconds);
 			if (!Number.isFinite(val) || val === 0)
 				return;
-			Mpris.scratchSeek(-val, 0);
+			Mpris.scratchSeek(-val, 0, "", false);
 		}
 
 		function backwardPlayer(seconds: real, player: string): void {
 			const val = Math.abs(seconds);
 			if (!Number.isFinite(val) || val === 0)
 				return;
-			Mpris.scratchSeek(-val, 0, player);
+			Mpris.scratchSeek(-val, 0, player, false);
 		}
 
 		function setPosition(position: real): void {
-			Mpris.scratchSetPosition(position);
+			Mpris.scratchSetPosition(position, "", false);
 		}
 
 		function setPositionPlayer(position: real, player: string): void {
-			Mpris.scratchSetPosition(position, player);
+			Mpris.scratchSetPosition(position, player, false);
 		}
 	}
 

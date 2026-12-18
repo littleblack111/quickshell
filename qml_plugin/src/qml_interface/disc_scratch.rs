@@ -29,6 +29,9 @@ mod qobject {
 
         #[qinvokable]
         fn is_releasing(self: Pin<&mut DiscScratch>) -> bool;
+
+        #[qinvokable]
+        fn is_ducked(self: Pin<&mut DiscScratch>) -> bool;
     }
 }
 
@@ -75,5 +78,9 @@ impl qobject::DiscScratch {
 
     fn is_releasing(self: Pin<&mut Self>) -> bool {
         self.rust().engine.as_ref().is_some_and(DiscScratchEngine::is_releasing)
+    }
+
+    fn is_ducked(self: Pin<&mut Self>) -> bool {
+        self.rust().engine.as_ref().is_some_and(DiscScratchEngine::is_ducked)
     }
 }

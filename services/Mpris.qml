@@ -21,6 +21,7 @@ Singleton {
 	property MprisPlayer trackedPlayer: null
 	property MprisPlayer activePlayer: root.preferredPlayer() ?? (root.isSelectablePlayer(root.trackedPlayer) ? root.trackedPlayer : root.fallbackPlayer())
 	property bool isScratching: false
+	property bool isScratchingActivePlayer: root.isScratching && root._scratchPlayer === root.activePlayer
 	property real scratchPos: 0
 	property real _pendingDelta: 0
 	property MprisPlayer _scratchPlayer: null
@@ -28,9 +29,7 @@ Singleton {
 	property real _scrollRate: 0
 	property int _skipPhase: 0
 	property MprisPlayer _skipPlayer: null
-	property bool _skipPaused: false
 	property bool _skipAdvanced: false
-	property bool _skipResumed: false
 	property double _skipStartMs: 0
 	signal trackChanged(reverse: bool)
 	signal scratched(direction: real, speed: real)
@@ -214,11 +213,11 @@ Singleton {
 		return players[0] ?? null;
 	}
 
-	function resolvePlayer(selector: string): MprisPlayer {
+	function resolvePlayer(selector: string, usePreferred = true): MprisPlayer {
 		const spec = (selector ?? "").trim();
 		if (spec === "")
-			return root.isSelectablePlayer(root.activePlayer) ? root.activePlayer : null;
-		const players = root.orderedPlayers();
+			return usePreferred && root.isSelectablePlayer(root.activePlayer) ? root.activePlayer : root.fallbackPlayer();
+		const players = usePreferred ? root.orderedPlayers() : Mpris.players.values.filter(p => root.isSelectablePlayer(p));
 		for (const raw of spec.split(",")) {
 			const name = raw.trim();
 			if (name === "")
@@ -230,14 +229,17 @@ Singleton {
 		return null;
 	}
 
-	function scratchSeek(delta: real, intensity: real, playerSelector = "") {
-		const p = root.resolvePlayer(playerSelector);
+	function scratchSeek(delta: real, intensity: real, playerSelector = "", usePreferred = true) {
+		const p = root.resolvePlayer(playerSelector, usePreferred);
 		if (!p?.canSeek || !Number.isFinite(delta) || delta === 0)
 			return;
-		if (p !== root.activePlayer)
-			root.setActivePlayer(p);
-		else
-			root.setPreferredPlayer(p);
+		if (usePreferred) {
+			if (p !== root.activePlayer)
+				root.setActivePlayer(p);
+			else
+				root.setPreferredPlayer(p);
+		}
+		DiscScratch.set_target(p.desktopEntry ?? "", p.identity ?? "");
 		const now = Date.now();
 		const dt = Math.max(15, now - root._lastScratchMs);
 		if (!root.isScratching || root._lastScratchMs === 0 || dt > 500) {
@@ -265,33 +267,33 @@ Singleton {
 		seekDebounceTimer.restart();
 	}
 
-	function scratchSetPosition(position: real, playerSelector = "") {
-		const p = root.resolvePlayer(playerSelector);
+	function scratchSetPosition(position: real, playerSelector = "", usePreferred = true) {
+		const p = root.resolvePlayer(playerSelector, usePreferred);
 		if (!p?.canSeek || !p.positionSupported || !Number.isFinite(position))
 			return;
-		if (p !== root.activePlayer)
-			root.setActivePlayer(p);
-		else
-			root.setPreferredPlayer(p);
+		if (usePreferred) {
+			if (p !== root.activePlayer)
+				root.setActivePlayer(p);
+			else
+				root.setPreferredPlayer(p);
+		}
 		const clamped = Math.max(0, Math.min(p.length || Infinity, position));
 		const cur = root.isScratching ? root.scratchPos : p.position;
 		const delta = clamped - cur;
 		if (Math.abs(delta) < 0.01)
 			return;
-		root.scratchSeek(delta, 0, playerSelector);
+		root.scratchSeek(delta, 0, playerSelector, usePreferred);
 	}
 
 	function scratchNext() {
 		const p = root.activePlayer;
-		if (!p || root._skipPhase !== 0)
+		if (!p || !p.canGoNext || root._skipPhase !== 0)
 			return;
 		const playing = p.isPlaying || p.playbackState === MprisPlaybackState.Playing;
 		const speed = 1.5;
 		root._skipPlayer = p;
 		root._skipPhase = 1;
-		root._skipPaused = false;
 		root._skipAdvanced = false;
-		root._skipResumed = false;
 		root._skipStartMs = Date.now();
 		root.scratched(1.0, speed);
 		if (!playing) {
@@ -306,62 +308,51 @@ Singleton {
 		root.isScratching = true;
 		root._scratchPlayer = p;
 		root.scratchPos = p.length > 0 ? p.length : (p.position ?? 0);
+		DiscScratch.set_target(p.desktopEntry ?? "", p.identity ?? "");
 		DiscScratch.scratch(1.0, speed);
 		scratchSkipTimer.restart();
 	}
 
 	function pollScratchSkip() {
 		const active = DiscScratch.is_scratching();
+		const elapsed = Date.now() - root._skipStartMs;
 		if (root._skipPhase === 1) {
 			if (active) {
 				root._skipPhase = 2;
-				if (root._skipPlayer?.canPause) {
-					root._skipPaused = true;
-					root._skipPlayer.pause();
-					root._skipPlayer.next();
-					root._skipPlayer.pause();
-					root._skipAdvanced = true;
-				}
-			} else if (Date.now() - root._skipStartMs >= 80) {
+			} else if (elapsed >= 80) {
 				root.finishScratchSkip();
+				return;
+			} else {
+				return;
 			}
-			return;
 		}
 		if (root._skipPhase !== 2)
 			return;
 		const p = root._skipPlayer;
-		if (root._skipPaused && root._skipAdvanced && !root._skipResumed && p === root.activePlayer && DiscScratch.is_releasing()) {
-			root._skipResumed = true;
-			p.play();
+		if (!root._skipAdvanced && p === root.activePlayer && (DiscScratch.is_ducked() || elapsed >= 120)) {
+			root._skipAdvanced = true;
+			root.__reverse = false;
+			p.next();
 		}
-		if (!active || Date.now() - root._skipStartMs > 1600)
+		if (!active || elapsed > 1600)
 			root.finishScratchSkip();
 	}
 
 	function finishScratchSkip() {
 		scratchSkipTimer.stop();
 		const p = root._skipPlayer;
-		const paused = root._skipPaused;
 		const advanced = root._skipAdvanced;
-		const resumed = root._skipResumed;
 		root._skipPhase = 0;
 		root._skipPlayer = null;
-		root._skipPaused = false;
 		root._skipAdvanced = false;
-		root._skipResumed = false;
 		root.isScratching = false;
 		root._scratchPlayer = null;
 		root.scratchPos = 0;
-		if (!p || p !== root.activePlayer) {
-			if (paused && !resumed && p && Mpris.players.values.includes(p))
-				p.play();
+		if (!p || p !== root.activePlayer)
 			return;
-		}
 		root.__reverse = false;
 		if (!advanced)
 			p.next();
-		if (paused && !resumed)
-			p.play();
 	}
 
 	function updateTrack() {
