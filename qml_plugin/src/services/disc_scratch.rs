@@ -236,6 +236,11 @@ impl ScratchDsp {
         self.phase == DspPhase::Idle
     }
 
+    pub fn is_releasing(&self) -> bool {
+        self.phase == DspPhase::Scratching
+            && self.total_frames.saturating_sub(self.elapsed_frames) <= self.fade_out_frames
+    }
+
     pub fn clear_ring(&mut self) {
         self.write_pos = 0;
         self.valid_frames = 0;
@@ -805,6 +810,7 @@ impl EngineState {
 pub struct DiscScratchEngine {
     cmd_tx: pw::channel::Sender<Command>,
     scratch_active: Arc<AtomicBool>,
+    shared: Arc<Mutex<SharedAudioState>>,
     last_target: Mutex<
         Option<(
             String,
@@ -822,6 +828,8 @@ impl DiscScratchEngine {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let scratch_active = Arc::new(AtomicBool::new(false));
         let thread_scratch_active = Arc::clone(&scratch_active);
+        let shared = Arc::new(Mutex::new(SharedAudioState::new()));
+        let thread_shared = Arc::clone(&shared);
 
         let thread = thread::Builder::new()
             .name("pw-disc-scratch".to_owned())
@@ -831,6 +839,7 @@ impl DiscScratchEngine {
                         cmd_rx,
                         ready_tx,
                         thread_scratch_active,
+                        thread_shared,
                     )
                 },
             )
@@ -841,6 +850,7 @@ impl DiscScratchEngine {
                 Self {
                     cmd_tx,
                     scratch_active,
+                    shared,
                     last_target: Mutex::new(None),
                     thread: Some(thread),
                 },
@@ -889,6 +899,10 @@ impl DiscScratchEngine {
 
     pub fn is_scratching(&self) -> bool {
         self.scratch_active.load(Ordering::Acquire)
+    }
+
+    pub fn is_releasing(&self) -> bool {
+        self.shared.try_lock().is_ok_and(|guard| guard.dsp.is_releasing())
     }
 }
 
@@ -1279,6 +1293,7 @@ fn run_pw_loop(
     cmd_rx: pw::channel::Receiver<Command>,
     ready_tx: mpsc::SyncSender<Result<(), String>>,
     scratch_active: Arc<AtomicBool>,
+    shared: Arc<Mutex<SharedAudioState>>,
 ) {
     let init_res = (|| -> Result<_, String> {
         let mainloop = MainLoopRc::new(None).map_err(|e| format!("MainLoopRc::new: {e}"))?;
@@ -1303,7 +1318,6 @@ fn run_pw_loop(
         }
     };
 
-    let shared = Arc::new(Mutex::new(SharedAudioState::new()));
     let state = Rc::new(RefCell::new(EngineState::new()));
     let (evt_tx, evt_rx) = pw::channel::channel::<InternalEvent>();
 

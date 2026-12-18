@@ -29,6 +29,8 @@ Singleton {
 	property int _skipPhase: 0
 	property MprisPlayer _skipPlayer: null
 	property bool _skipPaused: false
+	property bool _skipAdvanced: false
+	property bool _skipResumed: false
 	property double _skipStartMs: 0
 	signal trackChanged(reverse: bool)
 	signal scratched(direction: real, speed: real)
@@ -288,6 +290,8 @@ Singleton {
 		root._skipPlayer = p;
 		root._skipPhase = 1;
 		root._skipPaused = false;
+		root._skipAdvanced = false;
+		root._skipResumed = false;
 		root._skipStartMs = Date.now();
 		root.scratched(1.0, speed);
 		if (!playing) {
@@ -314,13 +318,23 @@ Singleton {
 				if (root._skipPlayer?.canPause) {
 					root._skipPaused = true;
 					root._skipPlayer.pause();
+					root._skipPlayer.next();
+					root._skipPlayer.pause();
+					root._skipAdvanced = true;
 				}
 			} else if (Date.now() - root._skipStartMs >= 80) {
 				root.finishScratchSkip();
 			}
 			return;
 		}
-		if (root._skipPhase === 2 && (!active || Date.now() - root._skipStartMs > 1600))
+		if (root._skipPhase !== 2)
+			return;
+		const p = root._skipPlayer;
+		if (root._skipPaused && root._skipAdvanced && !root._skipResumed && p === root.activePlayer && DiscScratch.is_releasing()) {
+			root._skipResumed = true;
+			p.play();
+		}
+		if (!active || Date.now() - root._skipStartMs > 1600)
 			root.finishScratchSkip();
 	}
 
@@ -328,20 +342,25 @@ Singleton {
 		scratchSkipTimer.stop();
 		const p = root._skipPlayer;
 		const paused = root._skipPaused;
+		const advanced = root._skipAdvanced;
+		const resumed = root._skipResumed;
 		root._skipPhase = 0;
 		root._skipPlayer = null;
 		root._skipPaused = false;
+		root._skipAdvanced = false;
+		root._skipResumed = false;
 		root.isScratching = false;
 		root._scratchPlayer = null;
 		root.scratchPos = 0;
 		if (!p || p !== root.activePlayer) {
-			if (paused && p && Mpris.players.values.includes(p))
+			if (paused && !resumed && p && Mpris.players.values.includes(p))
 				p.play();
 			return;
 		}
 		root.__reverse = false;
-		p.next();
-		if (paused)
+		if (!advanced)
+			p.next();
+		if (paused && !resumed)
 			p.play();
 	}
 
