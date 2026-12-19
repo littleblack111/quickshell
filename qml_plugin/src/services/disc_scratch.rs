@@ -44,6 +44,7 @@ const MIN_VALID_FRAMES: usize = SAMPLE_RATE / 10; // 100ms
 const SILENCE_CHECK_FRAMES: usize = SAMPLE_RATE / 4; // 250ms
 const WRAP_XFADE_FRAMES: usize = 512;
 const WATCHDOG_TIMEOUT_MS: u64 = 1_500;
+const INITIAL_PROPS_SEQ: i32 = 1;
 
 const SCRATCH_PLAYBACK_NODE: &str = "quickshell-disc-scratch";
 const SCRATCH_CAPTURE_NODE: &str = "quickshell-disc-scratch-capture";
@@ -239,6 +240,16 @@ impl ScratchDsp {
     pub fn is_releasing(&self) -> bool {
         self.phase == DspPhase::Scratching
             && self.total_frames.saturating_sub(self.elapsed_frames) <= self.fade_out_frames
+    }
+
+    pub fn reset_idle(&mut self) {
+        self.phase = DspPhase::Idle;
+        self.elapsed_frames = 0;
+        self.total_frames = 0;
+        self.reenter_frames_left = 0;
+        self.cur_scratch_gain = 0.0;
+        self.cur_player_gain = 1.0;
+        self.last_sent_player_gain = 1.0;
     }
 
     pub fn clear_ring(&mut self) {
@@ -767,6 +778,7 @@ struct NodeEntry {
     user_muted: Rc<Cell<bool>>,
     user_volume: Rc<Cell<f32>>,
     self_ducking: Rc<Cell<bool>>,
+    props_known: Rc<Cell<bool>>,
 }
 
 struct ClientEntry {
@@ -788,8 +800,13 @@ struct EngineState {
     clients: HashMap<u32, ClientEntry>,
     matched_node_id: Option<u32>,
     ducked_node_id: Option<u32>,
+    saved_duck_props: Option<(
+        f32,
+        bool,
+    )>,
     scratch_seq: u64,
     active_capture: Option<ActiveCapture>,
+    playback: Option<StreamRc>,
 }
 
 impl EngineState {
@@ -801,8 +818,10 @@ impl EngineState {
             clients: HashMap::new(),
             matched_node_id: None,
             ducked_node_id: None,
+            saved_duck_props: None,
             scratch_seq: 0,
             active_capture: None,
+            playback: None,
         }
     }
 }
@@ -810,6 +829,7 @@ impl EngineState {
 pub struct DiscScratchEngine {
     cmd_tx: pw::channel::Sender<Command>,
     scratch_active: Arc<AtomicBool>,
+    player_ducked: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedAudioState>>,
     last_target: Mutex<
         Option<(
@@ -828,6 +848,8 @@ impl DiscScratchEngine {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let scratch_active = Arc::new(AtomicBool::new(false));
         let thread_scratch_active = Arc::clone(&scratch_active);
+        let player_ducked = Arc::new(AtomicBool::new(false));
+        let thread_player_ducked = Arc::clone(&player_ducked);
         let shared = Arc::new(Mutex::new(SharedAudioState::new()));
         let thread_shared = Arc::clone(&shared);
 
@@ -839,6 +861,7 @@ impl DiscScratchEngine {
                         cmd_rx,
                         ready_tx,
                         thread_scratch_active,
+                        thread_player_ducked,
                         thread_shared,
                     )
                 },
@@ -850,6 +873,7 @@ impl DiscScratchEngine {
                 Self {
                     cmd_tx,
                     scratch_active,
+                    player_ducked,
                     shared,
                     last_target: Mutex::new(None),
                     thread: Some(thread),
@@ -899,10 +923,15 @@ impl DiscScratchEngine {
 
     pub fn is_scratching(&self) -> bool {
         self.scratch_active.load(Ordering::Acquire)
+            || self.shared.try_lock().is_ok_and(|guard| !guard.dsp.is_idle())
     }
 
     pub fn is_releasing(&self) -> bool {
         self.shared.try_lock().is_ok_and(|guard| guard.dsp.is_releasing())
+    }
+
+    pub fn is_ducked(&self) -> bool {
+        self.player_ducked.load(Ordering::Acquire)
     }
 }
 
@@ -1192,6 +1221,9 @@ fn reconcile_target(state: &mut EngineState, core: &CoreRc, shared: &Arc<Mutex<S
                     .as_ref()
                     .is_some_and(|c| c.node_id == node_id && c.serial == entry.serial)
                 {
+                    ensure_target_ducked(
+                        state, shared,
+                    );
                     return;
                 }
             }
@@ -1224,6 +1256,46 @@ fn reconcile_target(state: &mut EngineState, core: &CoreRc, shared: &Arc<Mutex<S
             }
         }
     }
+    ensure_target_ducked(
+        state, shared,
+    );
+}
+
+fn ensure_target_ducked(state: &mut EngineState, shared: &Arc<Mutex<SharedAudioState>>) {
+    let Some(target_id) = state.matched_node_id else {
+        return;
+    };
+    if state.ducked_node_id == Some(target_id) {
+        return;
+    }
+    let Some(gain) = shared
+        .lock()
+        .ok()
+        .and_then(|guard| (!guard.dsp.is_idle()).then_some(guard.dsp.last_sent_player_gain))
+    else {
+        return;
+    };
+    if let Some((saved_vol, saved_muted)) = state.saved_duck_props {
+        if let Some(entry) = state.nodes.get(&target_id) {
+            if !entry.props_known.get() {
+                entry.user_volume.set(saved_vol);
+                entry.user_muted.set(saved_muted);
+                entry.props_known.set(true);
+            }
+        }
+    }
+    let can_duck = state.nodes.get(&target_id).is_some_and(|entry| !entry.user_muted.get());
+    if !can_duck {
+        return;
+    }
+    restore_ducked_node(state);
+    if let Some(entry) = state.nodes.get(&target_id) {
+        entry.self_ducking.set(true);
+    }
+    state.ducked_node_id = Some(target_id);
+    apply_player_duck(
+        state, gain,
+    );
 }
 
 fn apply_player_duck(state: &EngineState, gain: f32) {
@@ -1277,13 +1349,23 @@ fn finish_scratch(
     shared: &Arc<Mutex<SharedAudioState>>,
     wd_tx: &mpsc::Sender<WatchdogCmd>,
     scratch_active: &AtomicBool,
+    player_ducked: &AtomicBool,
 ) {
     let _ = wd_tx.send(WatchdogCmd::Disarm);
     if let Ok(mut guard) = shared.lock() {
         guard.scratch_active = false;
+        guard.dsp.reset_idle();
     }
     restore_ducked_node(state);
+    state.saved_duck_props = None;
+    if let Some(playback) = &state.playback {
+        let _ = playback.set_active(false);
+    }
     scratch_active.store(
+        false,
+        Ordering::Release,
+    );
+    player_ducked.store(
         false,
         Ordering::Release,
     );
@@ -1293,6 +1375,7 @@ fn run_pw_loop(
     cmd_rx: pw::channel::Receiver<Command>,
     ready_tx: mpsc::SyncSender<Result<(), String>>,
     scratch_active: Arc<AtomicBool>,
+    player_ducked: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedAudioState>>,
 ) {
     let init_res = (|| -> Result<_, String> {
@@ -1331,7 +1414,6 @@ fn run_pw_loop(
             *pw::keys::NODE_NAME => SCRATCH_PLAYBACK_NODE,
             *pw::keys::APP_NAME => SCRATCH_APP_NAME,
             *pw::keys::NODE_LATENCY => "256/48000",
-            *pw::keys::NODE_PASSIVE => "true",
         },
     ) {
         Ok(s) => s,
@@ -1448,6 +1530,8 @@ fn run_pw_loop(
         let _ = ready_tx.send(Err(format!("playback connect: {e}")));
         return;
     }
+    let _ = playback.set_active(false);
+    state.borrow_mut().playback = Some(playback.clone());
 
     let (wd_tx, wd_rx) = mpsc::channel::<WatchdogCmd>();
     let wd_evt_tx = evt_tx.clone();
@@ -1483,21 +1567,33 @@ fn run_pw_loop(
             let shared = Arc::clone(&shared);
             let wd_tx = wd_tx.clone();
             let scratch_active = Arc::clone(&scratch_active);
+            let player_ducked = Arc::clone(&player_ducked);
             move |evt| match evt {
                 InternalEvent::SetPlayerDuck(gain) => {
-                    let cur_gain = shared.lock().map_or(
-                        gain,
+                    let (is_idle, cur_gain) = shared.lock().map_or(
+                        (
+                            false, gain,
+                        ),
                         |g| {
                             if g.dsp.is_idle() {
-                                1.0
+                                (
+                                    true, 1.0,
+                                )
                             } else {
-                                g.dsp.last_sent_player_gain
+                                (
+                                    false,
+                                    g.dsp.last_sent_player_gain,
+                                )
                             }
                         },
                     );
                     let st = state.borrow();
                     apply_player_duck(
                         &st, cur_gain,
+                    );
+                    player_ducked.store(
+                        !is_idle && cur_gain <= 0.001,
+                        Ordering::Release,
                     );
                 }
                 InternalEvent::ScratchFinished => {
@@ -1517,17 +1613,21 @@ fn run_pw_loop(
                             &shared,
                             &wd_tx,
                             &scratch_active,
+                            &player_ducked,
                         );
                     }
                 }
                 InternalEvent::WatchdogExpired(seq) => {
                     let mut st = state.borrow_mut();
-                    if st.scratch_seq == seq && st.ducked_node_id.is_some() {
+                    if st.scratch_seq == seq
+                        && (st.ducked_node_id.is_some() || scratch_active.load(Ordering::Acquire))
+                    {
                         finish_scratch(
                             &mut st,
                             &shared,
                             &wd_tx,
                             &scratch_active,
+                            &player_ducked,
                         );
                     }
                 }
@@ -1595,6 +1695,7 @@ fn run_pw_loop(
                             let user_muted = Rc::new(Cell::new(false));
                             let user_volume = Rc::new(Cell::new(1.0_f32));
                             let self_ducking = Rc::new(Cell::new(false));
+                            let props_known = Rc::new(Cell::new(false));
                             let listener = node
                                 .add_listener_local()
                                 .param(
@@ -1602,8 +1703,13 @@ fn run_pw_loop(
                                         let user_muted = Rc::clone(&user_muted);
                                         let user_volume = Rc::clone(&user_volume);
                                         let self_ducking = Rc::clone(&self_ducking);
-                                        move |_, id, _, _, param| {
-                                            if id == ParamType::Props && !self_ducking.get() {
+                                        let props_known = Rc::clone(&props_known);
+                                        move |seq, id, _, _, param| {
+                                            if id == ParamType::Props
+                                                && (!self_ducking.get()
+                                                    || (seq == INITIAL_PROPS_SEQ
+                                                        && !props_known.get()))
+                                            {
                                                 if let Some(p) = param {
                                                     let (muted, vol) = parse_props_audio(p);
                                                     if let Some(m) = muted {
@@ -1612,6 +1718,7 @@ fn run_pw_loop(
                                                     if let Some(v) = vol {
                                                         user_volume.set(v);
                                                     }
+                                                    props_known.set(true);
                                                 }
                                             }
                                         }
@@ -1620,7 +1727,7 @@ fn run_pw_loop(
                                 .register();
                             node.subscribe_params(&[ParamType::Props]);
                             node.enum_params(
-                                0,
+                                INITIAL_PROPS_SEQ,
                                 Some(ParamType::Props),
                                 0,
                                 u32::MAX,
@@ -1641,6 +1748,7 @@ fn run_pw_loop(
                                     user_muted,
                                     user_volume,
                                     self_ducking,
+                                    props_known,
                                 },
                             );
                             reconcile_target(
@@ -1657,8 +1765,6 @@ fn run_pw_loop(
                 let state = Rc::clone(&state);
                 let core = core.clone();
                 let shared = Arc::clone(&shared);
-                let wd_tx = wd_tx.clone();
-                let scratch_active = Arc::clone(&scratch_active);
                 move |id| {
                     let mut st = state.borrow_mut();
                     if st.clients.remove(&id).is_some() {
@@ -1667,15 +1773,15 @@ fn run_pw_loop(
                         );
                         return;
                     }
-                    if st.nodes.remove(&id).is_some() {
+                    if let Some(removed) = st.nodes.remove(&id) {
                         if st.ducked_node_id == Some(id) {
-                            st.ducked_node_id = None;
-                            finish_scratch(
-                                &mut st,
-                                &shared,
-                                &wd_tx,
-                                &scratch_active,
+                            st.saved_duck_props = Some(
+                                (
+                                    removed.user_volume.get(),
+                                    removed.user_muted.get(),
+                                ),
                             );
+                            st.ducked_node_id = None;
                         }
                         reconcile_target(
                             &mut st, &core, &shared,
@@ -1695,6 +1801,7 @@ fn run_pw_loop(
             let shared = Arc::clone(&shared);
             let wd_tx = wd_tx.clone();
             let scratch_active = Arc::clone(&scratch_active);
+            let player_ducked = Arc::clone(&player_ducked);
             move |cmd| match cmd {
                 Command::SetTarget {
                     desktop_entry,
@@ -1704,14 +1811,16 @@ fn run_pw_loop(
                     if st.desktop_entry == desktop_entry && st.identity == identity {
                         return;
                     }
-                    if st.ducked_node_id.is_some() {
+                    if st.ducked_node_id.is_some() || scratch_active.load(Ordering::Acquire) {
                         finish_scratch(
                             &mut st,
                             &shared,
                             &wd_tx,
                             &scratch_active,
+                            &player_ducked,
                         );
                     }
+                    st.saved_duck_props = None;
                     st.desktop_entry = desktop_entry;
                     st.identity = identity;
                     reconcile_target(
@@ -1734,10 +1843,11 @@ fn run_pw_loop(
                         restore_ducked_node(&mut st);
                     }
 
-                    let triggered = if let Ok(mut guard) = shared.lock() {
+                    let (triggered, needs_unmark_ducked) = if let Ok(mut guard) = shared.lock() {
                         let ok = guard.dsp.trigger_scratch(
                             direction, intensity,
                         );
+                        let unmark = ok && guard.dsp.last_sent_player_gain > 0.001;
                         if ok {
                             guard.scratch_active = true;
                             #[cfg(test)]
@@ -1746,24 +1856,53 @@ fn run_pw_loop(
                                 std::sync::atomic::Ordering::SeqCst,
                             );
                         }
-                        ok
+                        (
+                            ok, unmark,
+                        )
                     } else {
-                        false
+                        (
+                            false, false,
+                        )
                     };
 
                     if !triggered {
                         return;
                     }
 
+                    if needs_unmark_ducked {
+                        player_ducked.store(
+                            false,
+                            Ordering::Release,
+                        );
+                    }
                     scratch_active.store(
                         true,
                         Ordering::Release,
                     );
+                    if let Some(playback) = &st.playback {
+                        let _ = playback.set_active(true);
+                    }
 
                     if st.ducked_node_id != Some(target_id) {
-                        if let Some(entry) = st.nodes.get(&target_id) {
-                            if !entry.user_muted.get() {
-                                entry.self_ducking.set(true);
+                        let duck_props = st.nodes.get(&target_id).map(
+                            |entry| {
+                                let props = (
+                                    entry.user_volume.get(),
+                                    entry.user_muted.get(),
+                                );
+                                if !props.1 {
+                                    entry.self_ducking.set(true);
+                                }
+                                props
+                            },
+                        );
+                        if let Some((vol, muted)) = duck_props {
+                            st.saved_duck_props = Some(
+                                (
+                                    vol, muted,
+                                ),
+                            );
+                            if !muted {
                                 st.ducked_node_id = Some(target_id);
                             }
                         }
@@ -1779,6 +1918,7 @@ fn run_pw_loop(
                         &shared,
                         &wd_tx,
                         &scratch_active,
+                        &player_ducked,
                     );
                     if let Some(ml) = mainloop_weak.upgrade() {
                         ml.quit();
@@ -1800,6 +1940,7 @@ fn run_pw_loop(
             &shared,
             &wd_tx,
             &scratch_active,
+            &player_ducked,
         );
         st.active_capture = None;
         st.nodes.clear();
@@ -2049,6 +2190,104 @@ mod tests {
     }
 
     #[test]
+    fn reset_idle_discards_pending_scratch_audio() {
+        let mut dsp = ScratchDsp::new();
+        fill_sine(
+            &mut dsp,
+            RING_FRAMES,
+            440.0,
+        );
+        assert!(
+            dsp.trigger_scratch(
+                1.0, 1.5,
+            )
+        );
+        let mut out = vec![0.0_f32; 256 * CHANNELS];
+        let ev = dsp.render(&mut out);
+        assert!(!ev.finished);
+        assert!(!dsp.is_idle());
+
+        dsp.reset_idle();
+        out.fill(1.0);
+        let ev = dsp.render(&mut out);
+        assert!(dsp.is_idle());
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert!(ev.player_gain.is_none());
+        assert!(!ev.finished);
+    }
+
+    #[test]
+    fn forward_skip_scratch_ducks_after_fade_in_and_releases_before_end() {
+        let mut dsp = ScratchDsp::new();
+        fill_sine(
+            &mut dsp,
+            RING_FRAMES,
+            440.0,
+        );
+        assert!(
+            dsp.trigger_scratch(
+                1.0, 1.5,
+            )
+        );
+        assert!(!dsp.is_releasing());
+
+        let mut out = vec![0.0_f32; 256 * CHANNELS];
+        let mut ducked_at_frame = None;
+        let mut released_at_frame = None;
+        let mut finished_at_frame = None;
+        let mut unducked_during_body = false;
+        let mut total_rendered = 0_usize;
+        let mut last_gain = 1.0_f32;
+
+        for _ in 0..200 {
+            let ev = dsp.render(&mut out);
+            total_rendered += 256;
+            if let Some(g) = ev.player_gain {
+                last_gain = g;
+                if g <= 0.001 && ducked_at_frame.is_none() {
+                    ducked_at_frame = Some(total_rendered);
+                }
+            }
+            if dsp.is_releasing() && released_at_frame.is_none() {
+                released_at_frame = Some(total_rendered);
+            }
+            if ducked_at_frame.is_some()
+                && released_at_frame.is_none()
+                && !ev.finished
+                && last_gain > 0.001
+            {
+                unducked_during_body = true;
+            }
+            if ev.finished {
+                finished_at_frame = Some(total_rendered);
+                break;
+            }
+        }
+
+        let ducked = ducked_at_frame.expect("expected player_gain <= 0.001 after fade_in");
+        let released = released_at_frame.expect("expected is_releasing() before end");
+        let finished = finished_at_frame.expect("expected scratch to terminate");
+        assert!(
+            ducked <= dsp.fade_in_frames + 256,
+            "expected duck within fade_in ({}), got {ducked}",
+            dsp.fade_in_frames
+        );
+        assert!(
+            !unducked_during_body,
+            "expected player to remain ducked until release"
+        );
+        assert!(
+            released < finished,
+            "expected release ({released}) before finish ({finished})"
+        );
+        assert!(
+            (last_gain - 1.0).abs() < 1e-4,
+            "expected player_gain to end at 1.0, got {last_gain}"
+        );
+        assert!(dsp.is_idle());
+    }
+
+    #[test]
     #[ignore]
     fn live_pipewire_scratch_smoke() {
         use std::{sync::atomic::Ordering, time::Instant};
@@ -2072,12 +2311,18 @@ mod tests {
         engine.scratch(
             -1.0, 1.2,
         );
+        let mut saw_ducked = false;
         while !test_diag::SCRATCH_FINISHED.load(Ordering::SeqCst)
             && t0.elapsed() < Duration::from_secs(2)
         {
-            thread::sleep(Duration::from_millis(20));
+            if engine.is_ducked() {
+                saw_ducked = true;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
         let elapsed = t0.elapsed();
+        thread::sleep(Duration::from_millis(30));
+        let ducked_after = engine.is_ducked();
 
         let triggered = test_diag::SCRATCH_TRIGGERED.load(Ordering::SeqCst);
         let rendered_frames = test_diag::RENDERED_FRAMES.load(Ordering::SeqCst);
@@ -2085,12 +2330,20 @@ mod tests {
         let finished = test_diag::SCRATCH_FINISHED.load(Ordering::SeqCst);
         let mute_restored = test_diag::LAST_MUTE_RESTORED.load(Ordering::SeqCst);
         println!(
-            "triggered={triggered} rendered_frames={rendered_frames} rendered_peak={rendered_peak} finished={finished} elapsed={elapsed:?} mute_restored={mute_restored}"
+            "triggered={triggered} saw_ducked={saw_ducked} ducked_after={ducked_after} rendered_frames={rendered_frames} rendered_peak={rendered_peak} finished={finished} elapsed={elapsed:?} mute_restored={mute_restored}"
         );
 
         assert!(
             triggered,
             "expected scratch to trigger"
+        );
+        assert!(
+            saw_ducked,
+            "expected engine.is_ducked() to become true during scratch"
+        );
+        assert!(
+            !ducked_after,
+            "expected engine.is_ducked() to return to false after finish"
         );
         assert!(
             finished,

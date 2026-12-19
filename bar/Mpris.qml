@@ -60,7 +60,7 @@ Item {
 			handle: Item
 			from: 0
 			to: activePlayer?.length || 0
-			value: Services.Mpris.isScratching ? Services.Mpris.scratchPos : (activePlayer?.position || 0)
+			value: Services.Mpris.isScratchingActivePlayer ? Services.Mpris.scratchPos : (activePlayer?.position || 0)
 			background: IRect {
 				anchors.fill: parent
 				color: Colors.accent
@@ -75,7 +75,7 @@ Item {
 
 					Behavior on width {
 						NumberAnimation {
-							duration: Services.Mpris.isScratching ? 120 : General.animationDuration / 2
+							duration: Services.Mpris.isScratchingActivePlayer ? 120 : General.animationDuration / 2
 							easing.type: Easing.OutQuad
 						}
 					}
@@ -150,7 +150,7 @@ Item {
 				ClippingWrapperRectangle {
 					id: image
 					anchors.fill: parent
-					radius: Services.Mpris.isScratching ? image.width / 2 : 6
+					radius: Services.Mpris.isScratchingActivePlayer ? image.width / 2 : 6
 					color: "transparent"
 
 					Behavior on radius {
